@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Live Streaming con WebRTC</title>
+</head>
+<body>
+  <h2>Live Streaming</h2>
+  <video id="localVideo" autoplay muted></video>
+  <video id="remoteVideo" autoplay></video>
+
+  <div>
+    <label for="source">Fuente:</label>
+    <select id="source">
+      <option value="camera">Cámara</option>
+      <option value="screen">Compartir pantalla</option>
+    </select>
+    <label style="margin-left:12px"><input type="checkbox" id="includeMic"> Incluir micrófono</label>
+  </div>
+
+  <div style="margin-top:8px">
+    <button id="startBroadcast">Transmitir (soy broadcaster)</button>
+    <button id="startWatch">Ver (soy espectador)</button>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const localVideo = document.getElementById('localVideo');
+    const remoteVideo = document.getElementById('remoteVideo');
+    const startBroadcastBtn = document.getElementById('startBroadcast');
+    const startWatchBtn = document.getElementById('startWatch');
+
+    function showMediaError(err) {
+      console.error('getUserMedia error:', err);
+      let message = (err && err.name) ? err.name + ': ' + (err.message || '') : String(err);
+      if (err && (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')) {
+        message = 'No camera or microphone were found. Please connect a device and try again.';
+      } else if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError' || err.name === 'NotReadableError')) {
+        message = 'Permission to use camera/microphone was denied or the device is busy. Allow access and retry.';
+      }
+      alert(message);
+    }
+
+    async function getMedia(options = { source: 'camera', includeMic: false }) {
+      try {
+        if (options.source === 'screen') {
+          const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+          if (options.includeMic) {
+            try {
+              const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              audioStream.getAudioTracks().forEach(t => displayStream.addTrack(t));
+            } catch (micErr) {
+              console.warn('Could not get microphone for screen share:', micErr);
+            }
+          }
+          return displayStream;
+        } else {
+          const constraints = { video: true, audio: options.includeMic };
+          return await navigator.mediaDevices.getUserMedia(constraints);
+        }
+      } catch (err) {
+        showMediaError(err);
+        return null;
+      }
+    }
+
+    // Broadcaster state: multiple peers (one per watcher)
+    const peers = {};
+    // Watcher state: single peer
+    let viewerPeer = null;
+
+    // --- Broadcast flow ---
+    startBroadcastBtn.onclick = async () => {
+      const source = document.getElementById('source').value;
+      const includeMic = document.getElementById('includeMic').checked;
+      const stream = await getMedia({ source, includeMic });
+      if (!stream) return;
+      localVideo.srcObject = stream;
+
+      // Tell server we're the broadcaster
+      socket.emit('broadcaster');
+
+      // When a watcher connects, server will tell us and we create a peer for them
+      socket.on('watcher', async watcherId => {
+        console.log('New watcher:', watcherId);
+        const pc = new RTCPeerConnection();
+        peers[watcherId] = pc;
+
+        stream.getTracks().forEach(track => pc.addTrack(track, stream));
+
+        pc.onicecandidate = e => {
+          if (e.candidate) socket.emit('ice-candidate', watcherId, e.candidate);
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            pc.close();
+            delete peers[watcherId];
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit('offer', watcherId, pc.localDescription);
+      });
+
+      // Answers from watchers
+      socket.on('answer', (watcherId, description) => {
+        const pc = peers[watcherId];
+        if (pc) pc.setRemoteDescription(description).catch(e => console.warn(e));
+      });
+
+      // ICE candidates from watchers
+      socket.on('ice-candidate', (fromId, candidate) => {
+        const pc = peers[fromId];
+        if (pc) pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(e => console.warn(e));
+      });
+    };
+
+    // --- Watcher flow ---
+    startWatchBtn.onclick = () => {
+      socket.emit('watcher');
+    };
+
+    // Receive an offer from the broadcaster (id, description)
+    socket.on('offer', async (broadcasterId, description) => {
+      console.log('Received offer from broadcaster', broadcasterId);
+      viewerPeer = new RTCPeerConnection();
+
+      viewerPeer.onicecandidate = e => {
+        if (e.candidate) socket.emit('ice-candidate', broadcasterId, e.candidate);
+      };
+
+      viewerPeer.ontrack = e => {
+        remoteVideo.srcObject = e.streams[0];
+      };
+
+      await viewerPeer.setRemoteDescription(description);
+
+      // Optionally include mic when answering
+      const includeMic = document.getElementById('includeMic').checked;
+      if (includeMic) {
+        try {
+          const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          audioStream.getAudioTracks().forEach(t => viewerPeer.addTrack(t, audioStream));
+        } catch (err) {
+          console.warn('Could not get mic for watcher:', err);
+        }
+      }
+
+      const answer = await viewerPeer.createAnswer();
+      await viewerPeer.setLocalDescription(answer);
+      socket.emit('answer', broadcasterId, viewerPeer.localDescription);
+    });
+
+    // ICE candidates: either for broadcaster peers or the viewer peer
+    socket.on('ice-candidate', (fromId, candidate) => {
+      if (peers[fromId]) {
+        peers[fromId].addIceCandidate(new RTCIceCandidate(candidate)).catch(e => console.warn(e));
+        return;
+      }
+      if (viewerPeer) {
+        viewerPeer.addIceCandidate(new RTCIceCandidate(candidate)).catch(e => console.warn(e));
+      }
+    });
+
+    socket.on('broadcaster', () => console.log('Broadcaster available'));
+    socket.on('broadcaster-closed', () => {
+      console.log('Broadcaster closed');
+      Object.values(peers).forEach(pc => pc.close());
+      Object.keys(peers).forEach(k => delete peers[k]);
+      if (viewerPeer) { viewerPeer.close(); viewerPeer = null; }
+    });
+  </script>
+</body>
+</html>
